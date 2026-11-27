@@ -30,6 +30,12 @@
 #define LOG_TAG "vendor.qti.vibrator"
 
 #include <dirent.h>
+/* [openui] open(), close(), write(), usleep(), PATH_MAX and errno are used
+ * directly; do not rely on libsoc_helper.h having pulled these in. */
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <unistd.h>
 #include <inttypes.h>
 #include <linux/input.h>
 #include <log/log.h>
@@ -42,9 +48,17 @@
 #include "effect.h"
 #endif
 
+/*
+ * [openui] libsoc_helper is not part of the CLO QSSI 16 tree. It is only
+ * used to enable external control on lahaina/shima/yupik class SoCs, so it
+ * is kept behind QTI_VIBRATOR_SOC_HELPER; without it external control is
+ * reported as unsupported, which is what the switch below gives on sm6150.
+ */
+#ifdef QTI_VIBRATOR_SOC_HELPER
 extern "C" {
 #include "libsoc_helper.h"
 }
+#endif
 namespace aidl {
 namespace android {
 namespace hardware {
@@ -70,7 +84,9 @@ InputFFDevice::InputFFDevice()
     const char *INPUT_DIR = "/dev/input/";
     char name[NAME_BUF_SIZE];
     int fd, ret;
+#ifdef QTI_VIBRATOR_SOC_HELPER
     soc_info_v0_1_t soc = {MSM_CPU_UNKNOWN};
+#endif
 
     mVibraFd = INVALID_VALUE;
     mSupportGain = false;
@@ -107,7 +123,26 @@ InputFFDevice::InputFFDevice()
             continue;
         }
 
-        if (strcmp(name, "qcom-hv-haptics") && strcmp(name, "qti-haptics")) {
+        /*
+         * [openui] tucana's DRV2604L is driven by Xiaomi's
+         * drv260x_input.c, which registers "drv260x:haptics" and speaks the
+         * same FF protocol as the QTI haptics drivers (FF_CUSTOM effect id in
+         * custom_data[0], play length returned in custom_data[1..2],
+         * strength by magnitude 0x3fff/0x5fff/0x7fff).
+         */
+        static const char *const kHapticsInputs[] = {
+            "qcom-hv-haptics",
+            "qti-haptics",
+            "drv260x:haptics",
+        };
+        bool known = false;
+        for (const char *input : kHapticsInputs) {
+            if (!strcmp(name, input)) {
+                known = true;
+                break;
+            }
+        }
+        if (!known) {
             ALOGD("not a qcom/qti haptics device\n");
             close(fd);
             continue;
@@ -129,6 +164,7 @@ InputFFDevice::InputFFDevice()
             if (test_bit(FF_GAIN, ffBitmask))
                 mSupportGain = true;
 
+#ifdef QTI_VIBRATOR_SOC_HELPER
             get_soc_info(&soc);
             ALOGD("msm CPU SoC ID: %d\n", soc.msm_cpu);
             switch (soc.msm_cpu) {
@@ -144,6 +180,9 @@ InputFFDevice::InputFFDevice()
                 mSupportExternalControl = false;
                 break;
             }
+#else
+            mSupportExternalControl = false;
+#endif
             break;
         }
 
@@ -503,8 +542,15 @@ ndk::ScopedAStatus Vibrator::getSupportedEffects(std::vector<Effect>* _aidl_retu
                      Effect::POP, Effect::HEAVY_CLICK, Effect::RINGTONE_12,
                      Effect::RINGTONE_13, Effect::RINGTONE_14, Effect::RINGTONE_15};
 #else
-    *_aidl_return = {Effect::CLICK, Effect::DOUBLE_CLICK, Effect::TICK, Effect::THUD,
-                     Effect::POP, Effect::HEAVY_CLICK};
+    /*
+     * [openui] Only the effects with their own waveforms in drv2604.bin
+     * (drv260x_input.c: CLICK, DOUBLE_CLICK, TICK and HEAVY_CLICK, three
+     * strengths each). The driver plays THUD and POP as a light click, so
+     * they are not advertised; perform() still accepts them and plays that
+     * click for callers that do not check.
+     */
+    *_aidl_return = {Effect::CLICK, Effect::DOUBLE_CLICK, Effect::TICK,
+                     Effect::HEAVY_CLICK};
 #endif
     return ndk::ScopedAStatus::ok();
 }

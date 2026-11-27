@@ -46,9 +46,12 @@
 #include "include/Vibrator.h"
 #include "VibratorPatterns.h"
 
+/* [openui] see Vibrator.cpp: libsoc_helper is optional. */
+#ifdef QTI_VIBRATOR_SOC_HELPER
 extern "C" {
 #include "libsoc_helper.h"
 }
+#endif
 
 namespace aidl {
 namespace android {
