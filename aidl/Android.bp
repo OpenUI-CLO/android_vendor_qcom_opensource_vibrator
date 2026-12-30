@@ -2,9 +2,9 @@ Common_CFlags = ["-Wall"]
 Common_CFlags += ["-Werror"]
 
 // [openui] The QSSI 16 tree has neither android.hardware.vibrator-ndk_platform
-// nor libsoc_helper. The HAL implements exactly IVibrator V1 (its VINTF
-// fragment declares no version, i.e. 1), so it links the frozen V1 NDK
-// backend. libsoc_helper is optional: see QTI_VIBRATOR_SOC_HELPER in
+// nor libsoc_helper. The HAL implements IVibrator V2, the version that its
+// VINTF fragment declares, so it links the frozen V2 NDK backend.
+// libsoc_helper is optional: see QTI_VIBRATOR_SOC_HELPER in
 // Vibrator.cpp.
 
 cc_library_shared {
@@ -20,7 +20,7 @@ cc_library_shared {
         "liblog",
         "libqtivibratoreffect",
         "libbinder_ndk",
-        "android.hardware.vibrator-V1-ndk",
+        "android.hardware.vibrator-V2-ndk",
     ],
     export_include_dirs: ["include"]
 }
@@ -42,7 +42,7 @@ cc_binary {
         "libutils",
         "libbase",
         "libbinder_ndk",
-        "android.hardware.vibrator-V1-ndk",
+        "android.hardware.vibrator-V2-ndk",
         "vendor.qti.hardware.vibrator.impl",
     ],
 }
@@ -62,7 +62,7 @@ cc_library_shared {
         "libqtivibratoreffect",
         "libqtivibratoreffectoffload",
         "libbinder_ndk",
-        "android.hardware.vibrator-V1-ndk",
+        "android.hardware.vibrator-V2-ndk",
     ],
     export_include_dirs: ["include"],
     header_libs: ["qti_kernel_headers"],
@@ -85,7 +85,7 @@ cc_binary {
         "libutils",
         "libbase",
         "libbinder_ndk",
-        "android.hardware.vibrator-V1-ndk",
+        "android.hardware.vibrator-V2-ndk",
         "vendor.qti.hardware.vibrator.offload.impl",
     ],
 }

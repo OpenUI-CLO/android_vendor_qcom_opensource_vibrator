@@ -67,6 +67,7 @@ namespace vibrator {
 #define STRONG_MAGNITUDE        0x7fff
 #define MEDIUM_MAGNITUDE        0x5fff
 #define LIGHT_MAGNITUDE         0x3fff
+#define MIN_AMPLITUDE_MAGNITUDE 0x1800
 #define INVALID_VALUE           -1
 #define CUSTOM_DATA_LEN         3
 #define NAME_BUF_SIZE           32
@@ -319,8 +320,8 @@ int InputFFDevice::setAmplitude(uint8_t amplitude) {
     if (mVibraFd == INVALID_VALUE)
         return 0;
 
-    tmp = amplitude * (STRONG_MAGNITUDE - LIGHT_MAGNITUDE) / 255;
-    tmp += LIGHT_MAGNITUDE;
+    tmp = amplitude * (STRONG_MAGNITUDE - MIN_AMPLITUDE_MAGNITUDE) / 255;
+    tmp += MIN_AMPLITUDE_MAGNITUDE;
     ie.type = EV_FF;
     ie.code = FF_GAIN;
     ie.value = tmp;
@@ -448,7 +449,7 @@ ndk::ScopedAStatus Vibrator::getCapabilities(int32_t* _aidl_return) {
     if (ff.mSupportGain)
         *_aidl_return |= IVibrator::CAP_AMPLITUDE_CONTROL;
     if (ff.mSupportEffects)
-        *_aidl_return |= IVibrator::CAP_PERFORM_CALLBACK;
+        *_aidl_return |= IVibrator::CAP_PERFORM_CALLBACK | IVibrator::CAP_COMPOSE_EFFECTS;
     if (ff.mSupportExternalControl)
         *_aidl_return |= IVibrator::CAP_EXTERNAL_CONTROL;
 
@@ -459,7 +460,9 @@ ndk::ScopedAStatus Vibrator::getCapabilities(int32_t* _aidl_return) {
 ndk::ScopedAStatus Vibrator::off() {
     int ret;
 
+    mCompositionSeq.fetch_add(1, std::memory_order_acq_rel);
     ALOGD("QTI Vibrator off");
+    std::lock_guard<std::mutex> lock(mFfMutex);
     if (ledVib.mDetected)
         ret = ledVib.off();
     else
@@ -474,11 +477,15 @@ ndk::ScopedAStatus Vibrator::on(int32_t timeoutMs,
                                 const std::shared_ptr<IVibratorCallback>& callback) {
     int ret;
 
+    mCompositionSeq.fetch_add(1, std::memory_order_acq_rel);
     ALOGD("Vibrator on for timeoutMs: %d", timeoutMs);
-    if (ledVib.mDetected)
-        ret = ledVib.on(timeoutMs);
-    else
-        ret = ff.on(timeoutMs);
+    {
+        std::lock_guard<std::mutex> lock(mFfMutex);
+        if (ledVib.mDetected)
+            ret = ledVib.on(timeoutMs);
+        else
+            ret = ff.on(timeoutMs);
+    }
 
     if (ret != 0)
         return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_SERVICE_SPECIFIC));
@@ -506,17 +513,42 @@ ndk::ScopedAStatus Vibrator::perform(Effect effect, EffectStrength es, const std
 
     ALOGD("Vibrator perform effect %d", effect);
 
-#ifdef TARGET_SUPPORTS_OFFLOAD
-    if (effect < Effect::CLICK ||  effect > Effect::RINGTONE_15)
-#else
-    if (effect < Effect::CLICK ||  effect > Effect::HEAVY_CLICK)
-#endif
-        return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_UNSUPPORTED_OPERATION));
-
     if (es != EffectStrength::LIGHT && es != EffectStrength::MEDIUM && es != EffectStrength::STRONG)
         return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_UNSUPPORTED_OPERATION));
 
-    ret = ff.playEffect((static_cast<int>(effect)), es, &playLengthMs);
+    int hwEffectId = static_cast<int>(effect);
+    EffectStrength hwStrength = es;
+    switch (effect) {
+        case Effect::CLICK:
+        case Effect::DOUBLE_CLICK:
+        case Effect::TICK:
+        case Effect::HEAVY_CLICK:
+            break;
+        case Effect::TEXTURE_TICK:
+            hwEffectId = static_cast<int>(Effect::TICK);
+            hwStrength = EffectStrength::MEDIUM;
+            break;
+        case Effect::THUD:
+            hwEffectId = 14;
+            break;
+        case Effect::POP:
+            hwEffectId = 15;
+            break;
+        default:
+#ifdef TARGET_SUPPORTS_OFFLOAD
+            if (effect < Effect::CLICK || effect > Effect::RINGTONE_15)
+                return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_UNSUPPORTED_OPERATION));
+#else
+            return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_UNSUPPORTED_OPERATION));
+#endif
+            break;
+    }
+
+    mCompositionSeq.fetch_add(1, std::memory_order_acq_rel);
+    {
+        std::lock_guard<std::mutex> lock(mFfMutex);
+        ret = ff.playEffect(hwEffectId, hwStrength, &playLengthMs);
+    }
     if (ret != 0)
         return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_SERVICE_SPECIFIC));
 
@@ -542,15 +574,9 @@ ndk::ScopedAStatus Vibrator::getSupportedEffects(std::vector<Effect>* _aidl_retu
                      Effect::POP, Effect::HEAVY_CLICK, Effect::RINGTONE_12,
                      Effect::RINGTONE_13, Effect::RINGTONE_14, Effect::RINGTONE_15};
 #else
-    /*
-     * [openui] Only the effects with their own waveforms in drv2604.bin
-     * (drv260x_input.c: CLICK, DOUBLE_CLICK, TICK and HEAVY_CLICK, three
-     * strengths each). The driver plays THUD and POP as a light click, so
-     * they are not advertised; perform() still accepts them and plays that
-     * click for callers that do not check.
-     */
     *_aidl_return = {Effect::CLICK, Effect::DOUBLE_CLICK, Effect::TICK,
-                     Effect::HEAVY_CLICK};
+                     Effect::THUD, Effect::POP, Effect::HEAVY_CLICK,
+                     Effect::TEXTURE_TICK};
 #endif
     return ndk::ScopedAStatus::ok();
 }
@@ -590,26 +616,152 @@ ndk::ScopedAStatus Vibrator::setExternalControl(bool enabled) {
     return ndk::ScopedAStatus::ok();
 }
 
-ndk::ScopedAStatus Vibrator::getCompositionDelayMax(int32_t* maxDelayMs  __unused) {
-    return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_UNSUPPORTED_OPERATION));
+static constexpr int32_t kComposeDelayMaxMs = 1000;
+static constexpr int32_t kComposeSizeMax = 16;
+
+static bool mapPrimitiveToHw(CompositePrimitive primitive, float scale,
+                             int* effectId, EffectStrength* strength, int32_t* durationMs) {
+    EffectStrength s = (scale < 0.40f) ? EffectStrength::LIGHT :
+                       (scale < 0.75f) ? EffectStrength::MEDIUM :
+                                         EffectStrength::STRONG;
+    switch (primitive) {
+        case CompositePrimitive::CLICK:
+            *effectId = static_cast<int>(Effect::CLICK);
+            *strength = s;
+            *durationMs = 12;
+            return true;
+        case CompositePrimitive::LIGHT_TICK:
+            *effectId = static_cast<int>(Effect::TICK);
+            *strength = s;
+            *durationMs = 8;
+            return true;
+        case CompositePrimitive::LOW_TICK:
+            *effectId = static_cast<int>(Effect::TICK);
+            *strength = EffectStrength::LIGHT;
+            *durationMs = 8;
+            return true;
+        case CompositePrimitive::THUD:
+            *effectId = 14;
+            *strength = s;
+            *durationMs = 25;
+            return true;
+        case CompositePrimitive::QUICK_RISE:
+            *effectId = 10;
+            *strength = s;
+            *durationMs = 70;
+            return true;
+        case CompositePrimitive::QUICK_FALL:
+            *effectId = 11;
+            *strength = s;
+            *durationMs = 70;
+            return true;
+        case CompositePrimitive::SLOW_RISE:
+            *effectId = 12;
+            *strength = s;
+            *durationMs = 320;
+            return true;
+        case CompositePrimitive::SPIN:
+            *effectId = 13;
+            *strength = s;
+            *durationMs = 90;
+            return true;
+        case CompositePrimitive::NOOP:
+            *effectId = INVALID_VALUE;
+            *strength = EffectStrength::LIGHT;
+            *durationMs = 0;
+            return true;
+        default:
+            return false;
+    }
 }
 
-ndk::ScopedAStatus Vibrator::getCompositionSizeMax(int32_t* maxSize __unused) {
-    return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_UNSUPPORTED_OPERATION));
+ndk::ScopedAStatus Vibrator::getCompositionDelayMax(int32_t* maxDelayMs) {
+    if (ledVib.mDetected || !ff.mSupportEffects)
+        return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_UNSUPPORTED_OPERATION));
+    *maxDelayMs = kComposeDelayMaxMs;
+    return ndk::ScopedAStatus::ok();
 }
 
-ndk::ScopedAStatus Vibrator::getSupportedPrimitives(std::vector<CompositePrimitive>* supported __unused) {
-    return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_UNSUPPORTED_OPERATION));
+ndk::ScopedAStatus Vibrator::getCompositionSizeMax(int32_t* maxSize) {
+    if (ledVib.mDetected || !ff.mSupportEffects)
+        return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_UNSUPPORTED_OPERATION));
+    *maxSize = kComposeSizeMax;
+    return ndk::ScopedAStatus::ok();
 }
 
-ndk::ScopedAStatus Vibrator::getPrimitiveDuration(CompositePrimitive primitive __unused,
-                                                  int32_t* durationMs __unused) {
-    return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_UNSUPPORTED_OPERATION));
+ndk::ScopedAStatus Vibrator::getSupportedPrimitives(std::vector<CompositePrimitive>* supported) {
+    if (ledVib.mDetected || !ff.mSupportEffects)
+        return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_UNSUPPORTED_OPERATION));
+    *supported = {
+        CompositePrimitive::CLICK,
+        CompositePrimitive::LIGHT_TICK,
+        CompositePrimitive::LOW_TICK,
+        CompositePrimitive::THUD,
+        CompositePrimitive::QUICK_RISE,
+        CompositePrimitive::QUICK_FALL,
+        CompositePrimitive::SLOW_RISE,
+        CompositePrimitive::SPIN,
+    };
+    return ndk::ScopedAStatus::ok();
 }
 
-ndk::ScopedAStatus Vibrator::compose(const std::vector<CompositeEffect>& composite __unused,
-                                     const std::shared_ptr<IVibratorCallback>& callback __unused) {
-    return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_UNSUPPORTED_OPERATION));
+ndk::ScopedAStatus Vibrator::getPrimitiveDuration(CompositePrimitive primitive,
+                                                  int32_t* durationMs) {
+    if (ledVib.mDetected || !ff.mSupportEffects)
+        return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_UNSUPPORTED_OPERATION));
+    int id = 0;
+    EffectStrength s = EffectStrength::MEDIUM;
+    if (!mapPrimitiveToHw(primitive, 1.0f, &id, &s, durationMs))
+        return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_UNSUPPORTED_OPERATION));
+    return ndk::ScopedAStatus::ok();
+}
+
+ndk::ScopedAStatus Vibrator::compose(const std::vector<CompositeEffect>& composite,
+                                     const std::shared_ptr<IVibratorCallback>& callback) {
+    if (ledVib.mDetected || !ff.mSupportEffects)
+        return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_UNSUPPORTED_OPERATION));
+    if (composite.empty() || composite.size() > static_cast<size_t>(kComposeSizeMax))
+        return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_ILLEGAL_ARGUMENT));
+
+    for (const auto& e : composite) {
+        if (e.delayMs < 0 || e.delayMs > kComposeDelayMaxMs || e.scale < 0.0f || e.scale > 1.0f)
+            return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_ILLEGAL_ARGUMENT));
+        int id = 0;
+        EffectStrength s = EffectStrength::MEDIUM;
+        int32_t dur = 0;
+        if (!mapPrimitiveToHw(e.primitive, e.scale, &id, &s, &dur))
+            return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_UNSUPPORTED_OPERATION));
+    }
+
+    uint64_t seq = mCompositionSeq.fetch_add(1, std::memory_order_acq_rel) + 1;
+    std::thread([this, composite, callback, seq] {
+        for (const auto& e : composite) {
+            if (e.delayMs > 0) {
+                usleep(static_cast<useconds_t>(e.delayMs) * 1000);
+            }
+            if (mCompositionSeq.load(std::memory_order_acquire) != seq)
+                return;
+            int id = 0;
+            EffectStrength s = EffectStrength::MEDIUM;
+            int32_t dur = 0;
+            if (!mapPrimitiveToHw(e.primitive, e.scale, &id, &s, &dur) || id == INVALID_VALUE)
+                continue;
+            long playLengthMs = dur;
+            {
+                std::lock_guard<std::mutex> lock(mFfMutex);
+                if (mCompositionSeq.load(std::memory_order_acquire) != seq)
+                    return;
+                ff.playEffect(id, s, &playLengthMs);
+            }
+            if (playLengthMs > 0 && playLengthMs <= 1000)
+                usleep(static_cast<useconds_t>(playLengthMs) * 1000);
+        }
+        if (callback != nullptr && mCompositionSeq.load(std::memory_order_acquire) == seq) {
+            callback->onComplete();
+        }
+    }).detach();
+
+    return ndk::ScopedAStatus::ok();
 }
 
 ndk::ScopedAStatus Vibrator::getSupportedAlwaysOnEffects(std::vector<Effect>* _aidl_return __unused) {
@@ -622,6 +774,43 @@ ndk::ScopedAStatus Vibrator::alwaysOnEnable(int32_t id __unused, Effect effect _
 }
 
 ndk::ScopedAStatus Vibrator::alwaysOnDisable(int32_t id __unused) {
+    return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_UNSUPPORTED_OPERATION));
+}
+
+ndk::ScopedAStatus Vibrator::getResonantFrequency(float* resonantFreqHz __unused) {
+    return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_UNSUPPORTED_OPERATION));
+}
+
+ndk::ScopedAStatus Vibrator::getQFactor(float* qFactor __unused) {
+    return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_UNSUPPORTED_OPERATION));
+}
+
+ndk::ScopedAStatus Vibrator::getFrequencyResolution(float* freqResolutionHz __unused) {
+    return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_UNSUPPORTED_OPERATION));
+}
+
+ndk::ScopedAStatus Vibrator::getFrequencyMinimum(float* freqMinimumHz __unused) {
+    return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_UNSUPPORTED_OPERATION));
+}
+
+ndk::ScopedAStatus Vibrator::getBandwidthAmplitudeMap(std::vector<float>* _aidl_return __unused) {
+    return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_UNSUPPORTED_OPERATION));
+}
+
+ndk::ScopedAStatus Vibrator::getPwlePrimitiveDurationMax(int32_t* durationMs __unused) {
+    return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_UNSUPPORTED_OPERATION));
+}
+
+ndk::ScopedAStatus Vibrator::getPwleCompositionSizeMax(int32_t* maxSize __unused) {
+    return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_UNSUPPORTED_OPERATION));
+}
+
+ndk::ScopedAStatus Vibrator::getSupportedBraking(std::vector<Braking>* supported __unused) {
+    return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_UNSUPPORTED_OPERATION));
+}
+
+ndk::ScopedAStatus Vibrator::composePwle(const std::vector<PrimitivePwle>& composite __unused,
+                                         const std::shared_ptr<IVibratorCallback>& callback __unused) {
     return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_UNSUPPORTED_OPERATION));
 }
 
